@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from recipe_service import MODEL, generate_recipe
+from recipe_service import generate_recipe_with_model
 
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIR = BASE_DIR.parent / "frontend"
@@ -79,7 +79,7 @@ def predict(payload: RecipePredictionRequest) -> RecipePredictionResponse:
         raise HTTPException(status_code=400, detail="Ajoute au moins un ingredient.")
 
     try:
-        recipe = generate_recipe(
+        recipe, model_used = generate_recipe_with_model(
             ingredients=all_ingredients,
             servings=payload.nombre_personne,
             personal_context=payload.contexte_personnel,
@@ -97,7 +97,7 @@ def predict(payload: RecipePredictionRequest) -> RecipePredictionResponse:
     except Exception as exc:  # pragma: no cover
         raise HTTPException(status_code=502, detail=f"Erreur lors de la generation: {exc}") from exc
 
-    return RecipePredictionResponse(recipe=recipe, model=MODEL)
+    return RecipePredictionResponse(recipe=recipe, model=model_used)
 
 
 @app.get("/", include_in_schema=False)

@@ -38,3 +38,6 @@ test-output/
 # Ignore any other files or directories you want to exclude from version control.
 # For example, if you have a 'temp' directory for temporary files, you can add:
 temp/
+
+# Garder le fichier d exemple versionne
+!.env.exemple
