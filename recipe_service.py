@@ -1,13 +1,40 @@
+import logging
 import os
-from typing import List, Optional
+import time
+from typing import List, Optional, Tuple
 
 from dotenv import load_dotenv
 from openai import OpenAI
 
 load_dotenv()
 
-MODEL = os.getenv("OPENROUTER_MODEL", "google/gemma-4-31b-it:free")
-# Exemple alternatif: MODEL = "google/gemma-3-27b-it:free"
+logger = logging.getLogger(__name__)
+
+# Modeles gratuits OpenRouter, du meilleur au moins bon (benchmark du 09/12/2026 sur le prompt Ymeal :
+# fiabilite, vitesse, respect du format, du regime et des ingredients interdits).
+# On essaie le suivant si le precedent echoue (503/429/504, timeout) ou renvoie une reponse vide.
+#   1. meta/muse-ember-1.1          : 4/4 reussites, ~5 s, tres bonne qualite
+#   2. google/gemma-4-31b-it        : bonne qualite mais souvent sature (503/504)
+#   3. particle-ai/particle-1       : correct, limite de debit frequente (429)
+#   4. nvidia/nemotron-3-ultra      : fiable mais lent (~60 s), dernier recours
+DEFAULT_MODELS = [
+    "meta/muse-ember-1.1:free",
+    "google/gemma-4-31b-it:free",
+    "particle-ai/particle-1:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+]
+
+# OPENROUTER_MODELS (liste separee par des virgules) remplace la liste par defaut.
+_env_models = [m.strip() for m in os.getenv("OPENROUTER_MODELS", "").split(",") if m.strip()]
+MODELS: List[str] = _env_models or DEFAULT_MODELS
+MODEL = MODELS[0]  # conserve pour compatibilite
+
+PER_MODEL_TIMEOUT_S = float(os.getenv("OPENROUTER_TIMEOUT_S", "45"))
+TOTAL_BUDGET_S = float(os.getenv("OPENROUTER_TOTAL_BUDGET_S", "100"))
+# Plusieurs de ces modeles "raisonnent" avant de repondre : sans budget suffisant
+# et sans limiter ce raisonnement, la reponse finale arrive vide.
+MAX_TOKENS = 1500
+REASONING = {"effort": "low", "exclude": True}
 
 _client: Optional[OpenAI] = None
 
@@ -22,6 +49,8 @@ def _get_client() -> OpenAI:
         _client = OpenAI(
             base_url="https://openrouter.ai/api/v1",
             api_key=api_key,
+            # Pas de nouvel essai sur le meme modele : on bascule directement sur le suivant.
+            max_retries=0,
         )
 
     return _client
@@ -110,6 +139,32 @@ def generate_recipe(
     max_time_minutes: Optional[int] = None,
     use_fridge: bool = False,
 ) -> str:
+    recipe, _model = generate_recipe_with_model(
+        ingredients=ingredients,
+        servings=servings,
+        personal_context=personal_context,
+        diet=diet,
+        forbidden_ingredients=forbidden_ingredients,
+        difficulty=difficulty,
+        dish_type=dish_type,
+        max_time_minutes=max_time_minutes,
+        use_fridge=use_fridge,
+    )
+    return recipe
+
+
+def generate_recipe_with_model(
+    ingredients: List[str],
+    servings: int,
+    personal_context: str = "",
+    diet: str = "",
+    forbidden_ingredients: Optional[List[str]] = None,
+    difficulty: str = "",
+    dish_type: str = "",
+    max_time_minutes: Optional[int] = None,
+    use_fridge: bool = False,
+) -> Tuple[str, str]:
+    """Genere une recette en essayant les modeles dans l'ordre. Renvoie (recette, modele utilise)."""
     if servings <= 0:
         raise ValueError("Le nombre de personnes (servings) doit etre > 0.")
 
@@ -126,15 +181,41 @@ def generate_recipe(
     )
 
     client = _get_client()
-    response = client.chat.completions.create(
-        model=MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        max_tokens=900,
-        temperature=0.7,
-        extra_headers={
-            "HTTP-Referer": "http://localhost",
-            "X-Title": "Recettes - API",
-        },
-    )
+    started = time.monotonic()
+    errors: List[str] = []
 
-    return response.choices[0].message.content or ""
+    for model in MODELS:
+        remaining = TOTAL_BUDGET_S - (time.monotonic() - started)
+        if remaining <= 5:
+            errors.append(f"{model}: budget de temps epuise")
+            break
+
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=MAX_TOKENS,
+                temperature=0.7,
+                timeout=min(PER_MODEL_TIMEOUT_S, remaining),
+                extra_body={"reasoning": REASONING},
+                extra_headers={
+                    "HTTP-Referer": "http://localhost",
+                    "X-Title": "Recettes - API",
+                },
+            )
+            content = (response.choices[0].message.content or "").strip() if response.choices else ""
+        except Exception as exc:  # 503 / 429 / 504 / timeout...
+            errors.append(f"{model}: {str(exc)[:120]}")
+            logger.warning("Modele %s en echec, bascule sur le suivant : %s", model, exc)
+            continue
+
+        if content:
+            return content, model
+
+        errors.append(f"{model}: reponse vide")
+        logger.warning("Modele %s : reponse vide, bascule sur le suivant", model)
+
+    raise RuntimeError(
+        "Le service de generation de recettes est sature, reessaie dans un instant. "
+        f"Details : {' | '.join(errors)}"
+    )
